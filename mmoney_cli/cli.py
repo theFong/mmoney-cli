@@ -1435,6 +1435,276 @@ def subscription_status():
 
 
 # ============================================================================
+# Transaction Rules Commands
+# ============================================================================
+
+_TRANSACTION_RULE_MUTATION_ERRORS = """
+fragment PayloadErrorFields on PayloadError {
+    fieldErrors {
+        field
+        messages
+        __typename
+    }
+    message
+    code
+    __typename
+}
+"""
+
+
+def _has_payload_errors(errors: Any) -> bool:
+    """Check whether a GraphQL mutation payload contains non-empty errors."""
+    if not errors:
+        return False
+    if isinstance(errors, dict):
+        return bool(errors.get("message") or errors.get("fieldErrors") or errors.get("code"))
+    return True
+
+
+async def _create_transaction_rule(
+    mm: MonarchMoney,
+    *,
+    set_category_id: str | None = None,
+    merchant_criteria: list[dict[str, str]] | None = None,
+    merchant_criteria_use_original_statement: bool = False,
+    amount_criteria: dict[str, Any] | None = None,
+    category_ids: list[str] | None = None,
+    account_ids: list[str] | None = None,
+    apply_to_existing_transactions: bool = False,
+    set_merchant_name: str | None = None,
+    add_tag_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create a Monarch transaction rule via GraphQL."""
+    from gql import gql
+
+    query = gql(
+        """
+        mutation Common_CreateTransactionRuleMutationV2($input: CreateTransactionRuleInput!) {
+            createTransactionRuleV2(input: $input) {
+                errors {
+                    ...PayloadErrorFields
+                    __typename
+                }
+                transactionRule {
+                    id
+                    __typename
+                }
+                __typename
+            }
+        }
+        """
+        + _TRANSACTION_RULE_MUTATION_ERRORS
+    )
+    rule_input: dict[str, Any] = {
+        "merchantCriteria": merchant_criteria,
+        "merchantCriteriaUseOriginalStatement": merchant_criteria_use_original_statement,
+        "amountCriteria": amount_criteria,
+        "categoryIds": category_ids,
+        "accountIds": account_ids,
+        "setCategoryAction": set_category_id,
+        "applyToExistingTransactions": apply_to_existing_transactions,
+    }
+    if set_merchant_name is not None:
+        rule_input["setMerchantAction"] = set_merchant_name
+    if add_tag_ids:
+        rule_input["addTagsAction"] = add_tag_ids
+
+    response = await mm.gql_call(
+        operation="Common_CreateTransactionRuleMutationV2",
+        graphql_query=query,  # pyright: ignore[reportArgumentType]
+        variables={"input": rule_input},
+    )
+    payload = response["createTransactionRuleV2"]
+    if _has_payload_errors(payload.get("errors")) or not payload.get("transactionRule"):
+        raise RuntimeError(str(payload.get("errors") or "Failed to create transaction rule"))
+    return payload["transactionRule"]
+
+
+async def _delete_transaction_rule(mm: MonarchMoney, rule_id: str) -> bool:
+    """Delete a Monarch transaction rule via GraphQL."""
+    from gql import gql
+
+    query = gql(
+        """
+        mutation Common_DeleteTransactionRule($id: ID!) {
+            deleteTransactionRule(id: $id) {
+                deleted
+                errors {
+                    ...PayloadErrorFields
+                    __typename
+                }
+                __typename
+            }
+        }
+        """
+        + _TRANSACTION_RULE_MUTATION_ERRORS
+    )
+    response = await mm.gql_call(
+        operation="Common_DeleteTransactionRule",
+        graphql_query=query,  # pyright: ignore[reportArgumentType]
+        variables={"id": rule_id},
+    )
+    payload = response["deleteTransactionRule"]
+    if _has_payload_errors(payload.get("errors")):
+        raise RuntimeError(str(payload.get("errors")))
+    return True
+
+
+@cli.group()
+def rules():
+    """Transaction rules management."""
+    pass
+
+
+@rules.command("list")
+def rules_list():
+    """List all transaction rules."""
+    mm = get_client()
+    result = run_async(mm.get_transaction_rules())  # pyright: ignore[reportAttributeAccessIssue]
+    output_result(result)
+
+
+@rules.command("create")
+@click.option(
+    "--merchant-contains",
+    multiple=True,
+    help="Match merchant containing text (repeatable)",
+)
+@click.option(
+    "--merchant-equals",
+    multiple=True,
+    help="Match exact merchant text (repeatable)",
+)
+@click.option(
+    "--original-statement/--no-original-statement",
+    default=False,
+    help="Match merchant criteria against original bank statement text",
+)
+@click.option(
+    "--amount",
+    type=float,
+    help="Match transaction amount (negative infers expense unless --expense/--income is set)",
+)
+@click.option(
+    "--amount-op",
+    type=click.Choice(["eq", "gt", "lt"], case_sensitive=False),
+    default="eq",
+    help="Amount comparison operator (default: eq)",
+)
+@click.option(
+    "--expense/--income",
+    "is_expense",
+    default=None,
+    help="Match expense or income for --amount",
+)
+@click.option(
+    "--account-id",
+    "-a",
+    "account_ids",
+    multiple=True,
+    help="Only match transactions in these account IDs (repeatable)",
+)
+@click.option(
+    "--from-category-id",
+    "from_category_ids",
+    multiple=True,
+    help="Only match transactions currently in these category IDs (repeatable)",
+)
+@click.option("--category-id", "-c", help="Category ID to assign when rule matches")
+@click.option("--set-merchant", "-m", help="Rename matching transactions' merchant to this name")
+@click.option(
+    "--tag-id",
+    "-t",
+    "tag_ids",
+    multiple=True,
+    help="Tag ID to add when rule matches (repeatable)",
+)
+@click.option(
+    "--apply-to-existing/--no-apply-to-existing",
+    default=False,
+    help="Also apply the rule to existing matching transactions",
+)
+@require_mutations
+def rules_create(
+    merchant_contains: tuple[str, ...],
+    merchant_equals: tuple[str, ...],
+    original_statement: bool,
+    amount: float | None,
+    amount_op: str,
+    is_expense: bool | None,
+    account_ids: tuple[str, ...],
+    from_category_ids: tuple[str, ...],
+    category_id: str | None,
+    set_merchant: str | None,
+    tag_ids: tuple[str, ...],
+    apply_to_existing: bool,
+) -> None:
+    """Create a transaction rule."""
+    if category_id is None and set_merchant is None and not tag_ids:
+        output_error(
+            code=ErrorCode.VALIDATION_MISSING_FIELD,
+            message="At least one action is required",
+            details="Provide --category-id, --set-merchant, or --tag-id.",
+            exit_code=ExitCode.VALIDATION_ERROR,
+        )
+
+    merchant_criteria: list[dict[str, str]] = [
+        {"operator": "contains", "value": val} for val in merchant_contains
+    ] + [{"operator": "eq", "value": val} for val in merchant_equals]
+
+    amount_criteria: dict[str, Any] | None = None
+    if amount is not None:
+        expense_flag = is_expense if is_expense is not None else (amount < 0)
+        amount_criteria = {
+            "operator": amount_op.lower(),
+            "isExpense": expense_flag,
+            "value": abs(amount),
+            "valueRange": None,
+        }
+
+    if (
+        not merchant_criteria
+        and amount_criteria is None
+        and not account_ids
+        and not from_category_ids
+    ):
+        output_error(
+            code=ErrorCode.VALIDATION_MISSING_FIELD,
+            message="At least one matching criterion is required",
+            details="Provide --merchant-contains, --merchant-equals, --amount, --account-id, or --from-category-id.",
+            exit_code=ExitCode.VALIDATION_ERROR,
+        )
+
+    mm = get_client()
+    result = run_async(
+        _create_transaction_rule(
+            mm,
+            set_category_id=category_id,
+            merchant_criteria=merchant_criteria or None,
+            merchant_criteria_use_original_statement=original_statement,
+            amount_criteria=amount_criteria,
+            category_ids=list(from_category_ids) or None,
+            account_ids=list(account_ids) or None,
+            apply_to_existing_transactions=apply_to_existing,
+            set_merchant_name=set_merchant,
+            add_tag_ids=list(tag_ids) or None,
+        )
+    )
+    output_result(result)
+
+
+@rules.command("delete")
+@click.argument("rule_id")
+@click.confirmation_option(prompt="Are you sure you want to delete this transaction rule?")
+@require_mutations
+def rules_delete(rule_id: str) -> None:
+    """Delete a transaction rule."""
+    mm = get_client()
+    result = run_async(_delete_transaction_rule(mm, rule_id))
+    click.echo(f"Deleted: {result}")
+
+
+# ============================================================================
 # Entry Point
 # ============================================================================
 

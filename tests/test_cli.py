@@ -1104,3 +1104,132 @@ class TestCLIBasics:
         assert "create" in result.output
         assert "update" in result.output
         assert "delete" in result.output
+
+
+# ============================================================================
+# Transaction Rules Commands Tests
+# ============================================================================
+
+
+class TestRulesCommands:
+    """Tests for transaction rules commands."""
+
+    def test_rules_list(self, runner, mock_mm):
+        """Test listing transaction rules."""
+        mock_mm.get_transaction_rules = AsyncMock(
+            return_value={
+                "transactionRules": [
+                    {
+                        "id": "rule_1",
+                        "order": 0,
+                        "merchantCriteria": [{"operator": "contains", "value": "monarch"}],
+                        "setCategoryAction": {"id": "cat_1", "name": "Software"},
+                    }
+                ]
+            }
+        )
+        with patch("mmoney_cli.cli.get_client", return_value=mock_mm):
+            result = runner.invoke(cli, ["-f", "json", "rules", "list"])
+
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["transactionRules"][0]["id"] == "rule_1"
+
+    def test_rules_create_blocked_in_readonly_mode(self, runner):
+        """Test that rules create is blocked without --allow-mutations."""
+        result = runner.invoke(
+            cli,
+            ["rules", "create", "--merchant-contains", "Uber", "-c", "cat_1"],
+        )
+        assert result.exit_code == 6  # MUTATION_BLOCKED
+
+    def test_rules_create_requires_action(self, runner):
+        """Test that rules create requires at least one action."""
+        result = runner.invoke(
+            cli,
+            ["--allow-mutations", "rules", "create", "--merchant-contains", "Uber"],
+        )
+        assert result.exit_code == 4  # VALIDATION_ERROR
+        error = json.loads(result.output)
+        assert error["error"]["code"] == "VALIDATION_MISSING_FIELD"
+
+    def test_rules_create_requires_criterion(self, runner):
+        """Test that rules create requires at least one matching criterion."""
+        result = runner.invoke(
+            cli,
+            ["--allow-mutations", "rules", "create", "-c", "cat_1"],
+        )
+        assert result.exit_code == 4  # VALIDATION_ERROR
+        error = json.loads(result.output)
+        assert error["error"]["code"] == "VALIDATION_MISSING_FIELD"
+
+    def test_rules_create_via_gql_fallback(self, runner):
+        """Test creating a rule via GraphQL fallback when SDK lacks create_transaction_rule."""
+        mm = MagicMock(spec=["gql_call"])
+        mm.gql_call = AsyncMock(
+            return_value={
+                "createTransactionRuleV2": {
+                    "errors": None,
+                    "transactionRule": {"id": "rule_new_1"},
+                }
+            }
+        )
+        with patch("mmoney_cli.cli.get_client", return_value=mm):
+            result = runner.invoke(
+                cli,
+                [
+                    "--allow-mutations",
+                    "-f",
+                    "json",
+                    "rules",
+                    "create",
+                    "--merchant-contains",
+                    "Deposit Sweep Interest",
+                    "--original-statement",
+                    "--amount",
+                    "-11280",
+                    "--account-id",
+                    "acc_1073",
+                    "--category-id",
+                    "cat_mortgage",
+                    "--apply-to-existing",
+                ],
+            )
+
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["id"] == "rule_new_1"
+        call_kwargs = mm.gql_call.call_args.kwargs
+        assert call_kwargs["operation"] == "Common_CreateTransactionRuleMutationV2"
+        rule_input = call_kwargs["variables"]["input"]
+        assert rule_input["merchantCriteria"] == [
+            {"operator": "contains", "value": "Deposit Sweep Interest"}
+        ]
+        assert rule_input["merchantCriteriaUseOriginalStatement"] is True
+        assert rule_input["amountCriteria"] == {
+            "operator": "eq",
+            "isExpense": True,
+            "value": 11280.0,
+            "valueRange": None,
+        }
+        assert rule_input["accountIds"] == ["acc_1073"]
+        assert rule_input["setCategoryAction"] == "cat_mortgage"
+        assert rule_input["applyToExistingTransactions"] is True
+
+    def test_rules_delete_via_gql_fallback(self, runner):
+        """Test deleting a rule via GraphQL fallback."""
+        mm = MagicMock(spec=["gql_call"])
+        mm.gql_call = AsyncMock(
+            return_value={"deleteTransactionRule": {"deleted": False, "errors": None}}
+        )
+        with patch("mmoney_cli.cli.get_client", return_value=mm):
+            result = runner.invoke(
+                cli,
+                ["--allow-mutations", "rules", "delete", "--yes", "rule_123"],
+            )
+
+        assert result.exit_code == 0
+        assert "Deleted: True" in result.output
+        call_kwargs = mm.gql_call.call_args.kwargs
+        assert call_kwargs["operation"] == "Common_DeleteTransactionRule"
+        assert call_kwargs["variables"] == {"id": "rule_123"}

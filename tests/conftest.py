@@ -5,6 +5,24 @@ from unittest.mock import MagicMock
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolate_user_state(tmp_path, monkeypatch):
+    """Prevent tests from reading or mutating the real ~/.mmoney dir or OS keychain."""
+    config_dir = tmp_path / ".mmoney"
+    monkeypatch.setattr("mmoney_cli.cli._CONFIG_DIR", config_dir)
+    monkeypatch.setattr("mmoney_cli.cli._CONFIG_FILE", config_dir / "config.json")
+    monkeypatch.setattr("mmoney_cli.cli._SESSION_FILE", config_dir / "session.pickle")
+
+    def _mock_set_password(service, username, password):
+        if not isinstance(password, str):
+            raise TypeError("password must be a string")
+
+    monkeypatch.setattr("mmoney_cli.cli.keyring.get_password", lambda *a, **kw: None)
+    monkeypatch.setattr("mmoney_cli.cli.keyring.set_password", _mock_set_password)
+    monkeypatch.setattr("mmoney_cli.cli.keyring.delete_password", lambda *a, **kw: None)
+    monkeypatch.delenv("MMONEY_DEVICE_ID", raising=False)
+
+
 @pytest.fixture
 def mock_mm():
     """Create a mock MonarchMoney client."""
