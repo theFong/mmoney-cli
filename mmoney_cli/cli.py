@@ -1474,23 +1474,7 @@ async def _create_transaction_rule(
     set_merchant_name: str | None = None,
     add_tag_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Create a Monarch transaction rule via SDK method or GraphQL fallback."""
-    create_fn: Callable[..., Coroutine[Any, Any, dict[str, Any]]] | None = getattr(
-        mm, "create_transaction_rule", None
-    )
-    if callable(create_fn):
-        return await create_fn(
-            set_category_id=set_category_id,
-            merchant_criteria=merchant_criteria,
-            merchant_criteria_use_original_statement=merchant_criteria_use_original_statement,
-            amount_criteria=amount_criteria,
-            category_ids=category_ids,
-            account_ids=account_ids,
-            apply_to_existing_transactions=apply_to_existing_transactions,
-            set_merchant_name=set_merchant_name,
-            add_tag_ids=add_tag_ids,
-        )
-
+    """Create a Monarch transaction rule via GraphQL."""
     from gql import gql
 
     query = gql(
@@ -1537,13 +1521,7 @@ async def _create_transaction_rule(
 
 
 async def _delete_transaction_rule(mm: MonarchMoney, rule_id: str) -> bool:
-    """Delete a Monarch transaction rule via SDK method or GraphQL fallback."""
-    delete_fn: Callable[..., Coroutine[Any, Any, bool]] | None = getattr(
-        mm, "delete_transaction_rule", None
-    )
-    if callable(delete_fn):
-        return bool(await delete_fn(rule_id))
-
+    """Delete a Monarch transaction rule via GraphQL."""
     from gql import gql
 
     query = gql(
